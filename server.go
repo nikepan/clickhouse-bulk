@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -17,14 +17,17 @@ import (
 	"runtime"
 	"runtime/debug"
 
-	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // auth headers of the clickhouse http interface
 const headerUser = "X-ClickHouse-User"
 const headerKey = "X-ClickHouse-Key"
+
+// time to finish in-flight requests after a stop signal
+const shutdownTimeout = 5 * time.Second
 
 // Server - main server object
 type Server struct {
@@ -45,10 +48,7 @@ type Status struct {
 
 // NewServer - create server
 func NewServer(listen string, collector *Collector, debug bool, logQueries bool) *Server {
-	e := echo.New()
-	e.HideBanner = true
-	e.HidePort = true
-	return &Server{listen, collector, debug, logQueries, e}
+	return &Server{listen, collector, debug, logQueries, echo.New()}
 }
 
 // requestCredentials - get credentials of the incoming request: basic auth
@@ -67,7 +67,7 @@ func requestCredentials(r *http.Request, query string) (user string, password st
 	return user, r.Header.Get(headerKey), true
 }
 
-func (server *Server) writeHandler(c echo.Context) error {
+func (server *Server) writeHandler(c *echo.Context) error {
 	q, _ := io.ReadAll(c.Request().Body)
 	s := string(q)
 
@@ -98,43 +98,73 @@ func (server *Server) writeHandler(c echo.Context) error {
 	return c.String(status, resp)
 }
 
-func (server *Server) statusHandler(c echo.Context) error {
+func (server *Server) statusHandler(c *echo.Context) error {
 	return c.JSON(200, Status{Status: "ok"})
 }
 
-func (server *Server) gcHandler(c echo.Context) error {
+func (server *Server) gcHandler(c *echo.Context) error {
 	runtime.GC()
 	return c.JSON(200, Status{Status: "GC"})
 }
 
-func (server *Server) freeMemHandler(c echo.Context) error {
+func (server *Server) freeMemHandler(c *echo.Context) error {
 	debug.FreeOSMemory()
 	return c.JSON(200, Status{Status: "freeMem"})
 }
 
 // manual trigger for cleaning tables
-func (server *Server) tablesCleanHandler(c echo.Context) error {
+func (server *Server) tablesCleanHandler(c *echo.Context) error {
 	server.Collector.CleanEmptyTables()
 	return c.JSON(200, Status{Status: "cleaned empty tables"})
 }
 
-// SetBodyLimit - reject requests with body larger than limit (echo format, e.g. "100M")
-func (server *Server) SetBodyLimit(limit string) {
-	server.echo.Use(middleware.BodyLimit(limit))
-}
-
-// Start - start http server
-func (server *Server) Start(cnf Config) error {
-	if cnf.UseTLS {
-		return server.echo.StartTLS(server.Listen, cnf.TLSCertFile, cnf.TLSKeyFile)
-	} else {
-		return server.echo.Start(server.Listen)
+// SetBodyLimit - reject requests with body larger than limit (e.g. "100M", see ParseByteSize)
+func (server *Server) SetBodyLimit(limit string) error {
+	size, err := ParseByteSize(limit)
+	if err != nil {
+		return err
 	}
+	server.echo.Use(middleware.BodyLimit(size))
+	return nil
 }
 
-// Shutdown - stop http server
-func (server *Server) Shutdown(ctx context.Context) error {
-	return server.echo.Shutdown(ctx)
+// Start - run http server until ctx is cancelled, then shut it down gracefully.
+// Returns nil after a clean shutdown.
+func (server *Server) Start(ctx context.Context, cnf Config) error {
+	var shutdownErr error
+	sc := echo.StartConfig{
+		Address:         server.Listen,
+		HideBanner:      true,
+		HidePort:        true,
+		GracefulTimeout: shutdownTimeout,
+		// called before Start returns, no extra sync needed
+		OnShutdownError: func(err error) { shutdownErr = err },
+		BeforeServeFunc: func(s *http.Server) error {
+			// echo v5 sets a 30s ReadTimeout, which would cut off slow
+			// uploads of big inserts; keep the v4 behavior (no timeout)
+			s.ReadTimeout = 0
+			return nil
+		},
+	}
+	var err error
+	if cnf.UseTLS {
+		// read files ourselves: echo resolves string paths with os.DirFS("."),
+		// which rejects absolute paths
+		var cert, key []byte
+		if cert, err = os.ReadFile(cnf.TLSCertFile); err != nil {
+			return fmt.Errorf("read tls cert: %w", err)
+		}
+		if key, err = os.ReadFile(cnf.TLSKeyFile); err != nil {
+			return fmt.Errorf("read tls key: %w", err)
+		}
+		err = sc.StartTLS(ctx, server.echo, cert, key)
+	} else {
+		err = sc.Start(ctx, server.echo)
+	}
+	if err != nil {
+		return err
+	}
+	return shutdownErr
 }
 
 // InitServer - run server
@@ -176,25 +206,22 @@ func RunServer(cnf Config) {
 
 	collect := NewCollector(sender, cnf.FlushCount, cnf.FlushInterval, cnf.CleanInterval, cnf.RemoveQueryID)
 
-	// send collected data on SIGTERM and exit
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-
 	srv := InitServer(cnf.Listen, collect, cnf.Debug, cnf.LogQueries)
 	if cnf.MaxBodySize != "" {
-		srv.SetBodyLimit(cnf.MaxBodySize)
+		if err := srv.SetBodyLimit(cnf.MaxBodySize); err != nil {
+			log.Fatalf("ERROR: max_body_size: %+v\n", err)
+		}
 	}
 
+	// send collected data on SIGTERM and exit
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-signals
-		log.Printf("STOP signal\n")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(ctx); err != nil {
-			log.Printf("Shutdown error %+v\n", err)
-			SafeQuit(collect, sender)
-			os.Exit(1)
-		}
+		log.Printf("STOP signal\n") // log before cancel to keep log order
+		cancel()
 	}()
 
 	if cnf.DumpCheckInterval >= 0 {
@@ -202,15 +229,12 @@ func RunServer(cnf Config) {
 	}
 
 	log.Printf("Server starting on %s\n", cnf.Listen)
-	err := srv.Start(cnf)
+	err := srv.Start(ctx, cnf)
 	if err != nil {
-		if errors.Is(err, http.ErrServerClosed) {
-			log.Printf("Server stopped\n")
-			SafeQuit(collect, sender)
-			return
-		}
-		log.Printf("ListenAndServe: %+v\n", err)
+		log.Printf("Server error: %+v\n", err)
 		SafeQuit(collect, sender)
 		os.Exit(1)
 	}
+	log.Printf("Server stopped\n")
+	SafeQuit(collect, sender)
 }

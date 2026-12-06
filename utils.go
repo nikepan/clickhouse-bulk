@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -195,4 +197,34 @@ func ReadConfig(configFile string) (Config, error) {
 	}
 	log.Printf("Using servers: %+v", strings.Join(redacted, ", "))
 	return cnf, nil
+}
+
+var byteSizePattern = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s?(?:([KMGTPE])(I?)B?|B?)$`)
+
+// ParseByteSize - parse human readable size like "100M", "512KiB" or "1.5G".
+// Same format as echo v4 body limit used: K/M/G/T/P/E are decimal (1000),
+// Ki/Mi/Gi/... are binary (1024), the trailing B is optional.
+func ParseByteSize(value string) (int64, error) {
+	parts := byteSizePattern.FindStringSubmatch(strings.TrimSpace(value))
+	if parts == nil {
+		return 0, fmt.Errorf("invalid size %q", value)
+	}
+	size, err := strconv.ParseFloat(parts[1], 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid size %q: %w", value, err)
+	}
+	if parts[2] != "" {
+		base := 1000.0
+		if parts[3] != "" {
+			base = 1024.0
+		}
+		exp := strings.Index("KMGTPE", strings.ToUpper(parts[2])) + 1
+		for i := 0; i < exp; i++ {
+			size *= base
+		}
+	}
+	if size < 1 || size > float64(1<<62) {
+		return 0, fmt.Errorf("size %q out of range", value)
+	}
+	return int64(size), nil
 }
