@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v5"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/stretchr/testify/assert"
 )
@@ -22,8 +22,10 @@ import (
 func TestRunServer(t *testing.T) {
 	cnf, _ := ReadConfig("wrong_config.json")
 	collector := NewCollector(&fakeSender{}, 1000, 1000, 0, true)
-	server := InitServer("", collector, false, true)
-	go server.Start(cnf)
+	server := InitServer("127.0.0.1:0", collector, false, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Start(ctx, cnf) }()
 	server.echo.POST("/", server.writeHandler)
 
 	status, resp := request("POST", "/", "", server.echo)
@@ -66,9 +68,13 @@ func TestRunServer(t *testing.T) {
 	status, resp = request("GET", "/debug/freemem", "", server.echo)
 	assert.Equal(t, status, http.StatusOK)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	server.Shutdown(ctx)
+	cancel()
+	select {
+	case err := <-done:
+		assert.Nil(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop after context cancel")
+	}
 }
 
 func TestServer_SafeQuit(t *testing.T) {
@@ -279,7 +285,7 @@ func TestServer_ClickHouseHeaderCredentialsNotLogged(t *testing.T) {
 func TestServer_BodyLimit(t *testing.T) {
 	collector := NewCollector(&fakeSender{}, 1000, 1000, 0, true)
 	server := InitServer("", collector, false, false)
-	server.SetBodyLimit("1K")
+	assert.Nil(t, server.SetBodyLimit("1K"))
 	big := strings.Repeat("a", 2048)
 	status, _ := request("POST", "/?query="+escTitle, big, server.echo)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, status)
